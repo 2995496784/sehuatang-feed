@@ -26,6 +26,20 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 BASE = "https://sehuatang.net/"
+# Hosts serving the same forum, tried in order when fetching. The main
+# domain sits behind a Cloudflare bot check that datacenter IPs (e.g.
+# GitHub Actions runners) cannot pass, so mirror domains are fallbacks.
+# Item links in the feed always use BASE regardless of the fetch host.
+# Override with SEHUATANG_HOSTS="https://a.example/,https://b.example/".
+DEFAULT_HOSTS = [
+    "https://sehuatang.net/",
+    "https://sehuatang.org/",
+    "https://dmn12.vip/",
+    "https://30fjp.com/",
+    "https://jq2t4.com/",
+    "https://kpqq4.com/",
+    "https://xo6c5.com/",
+]
 DEFAULT_KEYWORD = "新作预告"
 # Titles containing any of these terms are excluded from the feed.
 DEFAULT_EXCLUDE_TITLE_TERMS = ["动态"]
@@ -79,7 +93,8 @@ class Fetcher:
     RSSHub's sehuatang route uses) lets the real page through.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, base: str = BASE) -> None:
+        self.base = base if base.endswith("/") else base + "/"
         self.jar = CookieJar()
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self.jar)
@@ -87,13 +102,25 @@ class Fetcher:
         self.safeid: str | None = None
         # Optional login cookie, supplied via environment / CI secret only.
         self.extra_cookie = os.environ.get("SEHUATANG_COOKIE", "").strip()
+        # Diagnostics from the most recent search fetch (no secrets).
+        self.last_final_url = ""
+        self.last_page_len = 0
+        self.last_title = ""
 
     def _headers(self) -> dict[str, str]:
         headers = {
             "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Referer": BASE,
+            "Accept": (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "image/avif,image/webp,*/*;q=0.8"
+            ),
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": self.base,
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-User": "?1",
         }
         cookies = []
         if self.safeid:
@@ -121,7 +148,7 @@ class Fetcher:
     def get_search_page(self, keyword: str) -> str:
         # Prime the safeid cookie from the homepage if one is offered.
         try:
-            home = self.get(BASE)
+            home = self.get(self.base)
             match = SAFEID_RE.search(home)
             if match:
                 self.safeid = match.group(1)
@@ -131,16 +158,30 @@ class Fetcher:
         query = urllib.parse.urlencode(
             {"mod": "forum", "srchtxt": keyword, "searchsubmit": "yes"}
         )
-        url = f"{BASE}search.php?{query}"
-        _, page = self.get_with_url(url)
+        url = f"{self.base}search.php?{query}"
+        final_url, page = self.get_with_url(url)
 
         # Interstitial instead of results: pick up its safeid and retry once.
         if "viewthread" not in page and "thread-" not in page:
             match = SAFEID_RE.search(page)
             if match and match.group(1) != self.safeid:
                 self.safeid = match.group(1)
-                _, page = self.get_with_url(url)
+                final_url, page = self.get_with_url(url)
+
+        self.last_final_url = final_url
+        self.last_page_len = len(page)
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", page, re.I | re.S)
+        self.last_title = strip_tags(title_match.group(1)) if title_match else ""
         return page
+
+    def describe_last(self) -> str:
+        """One-line, secret-free summary of the last search fetch."""
+        # Drop the query string: challenge redirects carry tokens there.
+        url = self.last_final_url.split("?", 1)[0]
+        return (
+            f"host={self.base} final={url} bytes={self.last_page_len} "
+            f"title={self.last_title[:80]!r}"
+        )
 
     def get_search_pages(self, keyword: str, max_pages: int = 3) -> list[str]:
         """Fetch consecutive result pages, following the pagination links.
@@ -159,7 +200,7 @@ class Fetcher:
             next_url = None
             if candidates:
                 page_no, href = min(candidates)
-                next_url = urllib.parse.urljoin(BASE, html.unescape(href))
+                next_url = urllib.parse.urljoin(self.base, html.unescape(href))
                 visited.add(page_no)
             if not next_url:
                 break
@@ -338,30 +379,53 @@ def main(argv: list[str] | None = None) -> int:
         else [term for term in args.exclude_title if term]
     )
 
-    if args.html_file:
-        pages = [Path(args.html_file).read_text(encoding="utf-8", errors="replace")]
-    else:
-        pages = Fetcher().get_search_pages(args.keyword, max_pages=args.max_pages)
+    def collect(pages: list[str]) -> list[dict]:
+        found: list[dict] = []
+        seen_tids: set[str] = set()
+        for page in pages:
+            for item in parse_items(
+                page, limit=args.limit, exclude_title_terms=exclude_terms
+            ):
+                if item["tid"] in seen_tids:
+                    continue
+                seen_tids.add(item["tid"])
+                found.append(item)
+                if len(found) >= args.limit:
+                    return found
+        return found
 
     items: list[dict] = []
-    seen_tids: set[str] = set()
-    for page in pages:
-        for item in parse_items(
-            page, limit=args.limit, exclude_title_terms=exclude_terms
-        ):
-            if item["tid"] in seen_tids:
+    if args.html_file:
+        pages = [Path(args.html_file).read_text(encoding="utf-8", errors="replace")]
+        items = collect(pages)
+    else:
+        hosts = [
+            h.strip()
+            for h in os.environ.get("SEHUATANG_HOSTS", "").split(",")
+            if h.strip()
+        ] or DEFAULT_HOSTS
+        for host in hosts:
+            fetcher = Fetcher(host)
+            try:
+                pages = fetcher.get_search_pages(
+                    args.keyword, max_pages=args.max_pages
+                )
+            except Exception as exc:  # DNS / TLS / HTTP error: try next host.
+                print(f"WARN: fetch failed for {host}: {exc}", file=sys.stderr)
                 continue
-            seen_tids.add(item["tid"])
-            items.append(item)
-            if len(items) >= args.limit:
+            items = collect(pages)
+            print(
+                f"Fetched via {fetcher.describe_last()} -> {len(items)} items",
+                file=sys.stderr,
+            )
+            if items:
                 break
-        if len(items) >= args.limit:
-            break
     if not items:
         # Fail loudly and leave any previously published feed untouched.
         print(
-            "ERROR: no result items parsed; the site layout or access "
-            "check may have changed. Existing feed was not overwritten.",
+            "ERROR: no result items parsed from any host; the site layout "
+            "or access check (e.g. Cloudflare bot verification) may have "
+            "changed. Existing feed was not overwritten.",
             file=sys.stderr,
         )
         return 1
